@@ -11,20 +11,52 @@ local AIService = Knit.CreateService({
 	Client = {},
 	DetectionDistance = 50,
 	PlayerTrail = {},
+	WalkAnimationId = 78374179224946,
 })
 
--- add status logger
-local function LogStatus(msg)
-	print(("[AIService] %s"):format(msg))
+function AIService:KnitInit()
+	self._walkAnimTrack = nil
+	self._activeConnections = {}
+	self._isChasing = false
+	self._lastChaseTime = 0
+	self._chaseTimeout = 2
+	self._lastWaypointIndex = 1 
 end
 
 function AIService:KnitStart()
 	task.spawn(function()
-		self:PatrolWaypoints()
+		self:RunAI()
 	end)
 end
 
-function AIService:KnitInit() end
+function AIService:ApplyWalkAnimation(character)
+	if not character or not character:FindFirstChild("Humanoid") then return end
+
+	local humanoid = character.Humanoid
+
+	if not self._walkAnimTrack then
+		local walkAnim = Instance.new("Animation")
+		walkAnim.AnimationId = "rbxassetid://" .. self.WalkAnimationId
+
+		self._walkAnimTrack = humanoid:LoadAnimation(walkAnim)
+		self._walkAnimTrack.Looped = true
+		self._walkAnimTrack.Priority = Enum.AnimationPriority.Action
+		self._walkAnimTrack:AdjustSpeed(1.5)
+
+		self._walkAnimTrack.Stopped:Connect(function()
+			if self._walkAnimTrack then
+				self._walkAnimTrack:AdjustSpeed(1.5)
+				self._walkAnimTrack:Play(0.15)
+			end
+		end)
+	end
+
+	if not self._walkAnimTrack.IsPlaying then
+		self._walkAnimTrack:Play(0.3)
+	end
+
+	return self._walkAnimTrack
+end
 
 function AIService:FindMyersModel()
 	local myers
@@ -35,6 +67,15 @@ function AIService:FindMyersModel()
 			task.wait(1)
 		end
 	until myers
+
+	if myers and myers:FindFirstChild("HumanoidRootPart") and myers.HumanoidRootPart:CanSetNetworkOwnership() then
+		myers.HumanoidRootPart:SetNetworkOwnershipAuto(false)
+		myers.HumanoidRootPart:SetNetworkOwner(nil)
+
+		if myers:FindFirstChild("Humanoid") then
+			self:ApplyWalkAnimation(myers)
+		end
+	end
 
 	return myers
 end
@@ -51,28 +92,13 @@ function AIService:GetWaypoints()
 	return waypoints
 end
 
-function AIService:GetPath()
-	local path = PathfindingService:CreatePath({
-		AgentRadius = 2,
-		AgentHeight = 5,
-		AgentCanJump = true,
-		AgentMaxSlope = 45,
-	})
-	return path
-end
-
-function AIService:GetClosestPlayer()
+function AIService:GetClosestPlayer(myersRootPart)
 	local closestPlayer = nil
 	local closestDistance = nil
-	local myers = self:FindMyersModel()
-
-	if not myers or not myers:FindFirstChild("HumanoidRootPart") then
-		return nil
-	end
 
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
-			local distance = (player.Character.HumanoidRootPart.Position - myers.HumanoidRootPart.Position).Magnitude
+			local distance = (player.Character.HumanoidRootPart.Position - myersRootPart.Position).Magnitude
 
 			if not closestDistance or distance < closestDistance then
 				closestDistance = distance
@@ -81,162 +107,248 @@ function AIService:GetClosestPlayer()
 		end
 	end
 
-	return closestPlayer
+	return closestPlayer, closestDistance
 end
 
--- instrument MoveToPlayer
-function AIService:MoveToPlayer()
+function AIService:DisconnectAllConnections()
+	for _, connection in pairs(self._activeConnections) do
+		if typeof(connection) == "RBXScriptConnection" and connection.Connected then
+			connection:Disconnect()
+		end
+	end
+
+	self._activeConnections = {}
+end
+
+function AIService:MoveToPosition(humanoid, position)
+	humanoid:MoveTo(position)
+	return humanoid.MoveToFinished:Wait()
+end
+
+function AIService:HandleStuck(myers, humanoid)
+	local connection = RunService.Heartbeat:Connect(function()
+		if not myers or not myers:IsDescendantOf(workspace) then return end
+
+		local hasPath = humanoid:GetAttribute("HasPath")
+		if hasPath and humanoid.MoveToFinished:Wait() == false then
+			humanoid.Jump = true
+
+			local rootPart = myers:FindFirstChild("HumanoidRootPart")
+			if rootPart then
+				local randomAngle = math.rad(math.random(0, 360))
+				local newPosition = rootPart.Position + Vector3.new(math.cos(randomAngle), 0, math.sin(randomAngle)) * 5
+				humanoid:MoveTo(newPosition)
+			end
+		end
+	end)
+
+	table.insert(self._activeConnections, connection)
+end
+
+function AIService:GetPathParams(isChasing)
+	return {
+		AgentRadius = 2,
+		AgentHeight = 5,
+		AgentCanJump = true,
+		WaypointSpacing = isChasing and 2 or 4 
+	}
+end
+
+function AIService:PerformRaycast(fromPosition, toPosition, ignoreList)
+	local raycastParams = RaycastParams.new()
+	raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+	raycastParams.FilterDescendantsInstances = ignoreList or {}
+	
+	local direction = (toPosition - fromPosition).Unit
+	local distance = (toPosition - fromPosition).Magnitude
+	
+	return workspace:Raycast(fromPosition, direction * math.min(distance, 50), raycastParams)
+end
+
+function AIService:ChasePlayer(myers, humanoid, rootPart, player)
+	self:ApplyWalkAnimation(myers)
+	self._isChasing = true
+	self._lastChaseTime = tick()
+
+	if not player.Character or not player.Character:FindFirstChild("HumanoidRootPart") then return end
+
+	while self._isChasing and myers:IsDescendantOf(workspace) and humanoid.Health > 0 do
+
+		if not player or not player.Character or not player.Character:FindFirstChild("HumanoidRootPart") then
+			if tick() - self._lastChaseTime > self._chaseTimeout then
+				self._isChasing = false
+				break
+			else
+				task.wait(0.5)
+				continue
+			end
+		end
+
+		self._lastChaseTime = tick()
+		
+		local targetPosition = player.Character.HumanoidRootPart.Position
+		local path = PathfindingService:CreatePath(self:GetPathParams(true))
+		
+		local success = pcall(function()
+			path:ComputeAsync(rootPart.Position, targetPosition)
+		end)
+		
+		if success and path.Status == Enum.PathStatus.Success then
+			humanoid:SetAttribute("HasPath", true)
+			
+			for i = 2, #path:GetWaypoints() do
+				if not myers:IsDescendantOf(workspace) or humanoid.Health <= 0 then
+					self._isChasing = false
+					return
+				end
+				
+				if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+					local newTargetPos = player.Character.HumanoidRootPart.Position
+					local distance = (newTargetPos - rootPart.Position).Magnitude
+					
+					if distance < self.DetectionDistance then
+						self._lastChaseTime = tick()
+					elseif distance > self.DetectionDistance * 1.5 or tick() - self._lastChaseTime > self._chaseTimeout then
+						self._isChasing = false
+						break
+					end
+					
+					humanoid:MoveTo(path:GetWaypoints()[i].Position)
+					
+					if (newTargetPos - targetPosition).Magnitude > 5 then
+						break
+					end
+				end
+				
+				task.wait(0.1)
+			end
+		else
+			if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
+				humanoid:MoveTo(player.Character.HumanoidRootPart.Position)
+			end
+			task.wait(0.5)
+		end
+		
+		task.wait(0.1)
+	end
+
+	humanoid:SetAttribute("HasPath", false)
+	self._isChasing = false
+end
+
+function AIService:PatrolWaypoints(myers, humanoid, rootPart, waypoints)
+	local waypointIndex = self._lastWaypointIndex or 1
+
+	while true do
+		if not myers or not myers:IsDescendantOf(workspace) then return end
+
+		if not self._isChasing then
+			local player, distance = self:GetClosestPlayer(rootPart)
+			if player and distance <= self.DetectionDistance then
+				local raycastResult = self:PerformRaycast(
+					rootPart.Position, 
+					player.Character.HumanoidRootPart.Position,
+					{ myers }
+				)
+				
+				if (raycastResult and raycastResult.Instance:IsDescendantOf(player.Character)) or distance <= self.DetectionDistance * 0.5 then
+					humanoid:SetAttribute("HasPath", false)
+					self:ChasePlayer(myers, humanoid, rootPart, player)
+					task.wait(0.5)
+					continue
+				end
+			end
+		elseif self._isChasing then
+			task.wait(0.5)
+			continue
+		end
+
+		local currentWaypoint = waypoints[waypointIndex]
+
+		if currentWaypoint then
+			local path = PathfindingService:CreatePath(self:GetPathParams(false))
+
+			local success = pcall(function()
+				path:ComputeAsync(rootPart.Position, currentWaypoint.WorldPosition)
+			end)
+
+			if success and path.Status == Enum.PathStatus.Success then
+				local pathWaypoints = path:GetWaypoints()
+
+				for i = 2, #pathWaypoints do
+					if not myers or not myers:IsDescendantOf(workspace) then return end
+
+					humanoid:SetAttribute("HasPath", true)
+					local reached = self:MoveToPosition(humanoid, pathWaypoints[i].Position)
+
+					if not reached then
+						humanoid.Jump = true
+						local randomAngle = math.rad(math.random(0, 360))
+						local unstuckPos = rootPart.Position + Vector3.new(math.cos(randomAngle), 0, math.sin(randomAngle)) * 3
+						humanoid:MoveTo(unstuckPos)
+						task.wait(0.5)
+					end
+
+					local player, distance = self:GetClosestPlayer(rootPart)
+					if player and distance <= self.DetectionDistance then
+						local raycastResult = self:PerformRaycast(
+							rootPart.Position, 
+							player.Character.HumanoidRootPart.Position,
+							{ myers }
+						)
+						
+						local shouldChase = (raycastResult and raycastResult.Instance:IsDescendantOf(player.Character)) or distance <= self.DetectionDistance * 0.5
+
+						if shouldChase then
+							humanoid:SetAttribute("HasPath", false)
+							humanoid:MoveTo(rootPart.Position)
+							task.wait(0.1)
+							self:ChasePlayer(myers, humanoid, rootPart, player)
+
+							if not self._isChasing then
+								task.wait(1)
+							end
+
+							break
+						end
+					end
+				end
+			end
+
+			humanoid:SetAttribute("HasPath", false)
+
+			waypointIndex += 1
+			if waypointIndex > #waypoints then
+				waypointIndex = 1
+			end
+			
+			self._lastWaypointIndex = waypointIndex
+		end
+
+		task.wait(0.1)
+	end
+end
+
+function AIService:RunAI()
 	local myers = self:FindMyersModel()
-	if not myers or not myers:FindFirstChild("Humanoid") then
+	if not myers then return end
+
+	local humanoid = myers:FindFirstChild("Humanoid")
+	local rootPart = myers:FindFirstChild("HumanoidRootPart")
+
+	if not humanoid or not rootPart then return end
+
+	self:ApplyWalkAnimation(myers)
+	humanoid:SetAttribute("HasPath", false)
+	self:HandleStuck(myers, humanoid)
+
+	local waypoints = self:GetWaypoints()
+	if #waypoints == 0 then
+		warn("No waypoints found!")
 		return
 	end
 
-	local humanoid = myers.Humanoid
-	local rootPart = myers.HumanoidRootPart
-
-	local chaseStarted = false
-	local chaseReason = "unknown"
-
-	while task.wait(0.1) do
-		local closestPlayer = self:GetClosestPlayer()
-		if not closestPlayer or not closestPlayer.Character or not closestPlayer.Character:FindFirstChild("HumanoidRootPart") then
-			chaseReason = "lost player"
-			break
-		end
-
-		if not chaseStarted then
-			chaseStarted = true
-			LogStatus(("Chasing player %s"):format(closestPlayer.Name))
-		end
-
-		local playerRootPart = closestPlayer.Character.HumanoidRootPart
-		local distance = (playerRootPart.Position - rootPart.Position).Magnitude
-		if distance > self.DetectionDistance then
-			chaseReason = "player out of range"
-			break
-		end
-
-		local raycastParams = RaycastParams.new()
-		raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
-		raycastParams.FilterDescendantsInstances = { myers }
-		local direction = playerRootPart.Position - rootPart.Position
-		local raycastResult = workspace:Raycast(rootPart.Position, direction, raycastParams)
-
-		if not raycastResult or not raycastResult.Instance:IsDescendantOf(closestPlayer.Character) then
-			chaseReason = "line of sight lost"
-			break
-		end
-
-		local path = self:GetPath()
-		local success, result = pcall(function()
-			path:ComputeAsync(rootPart.Position, playerRootPart.Position)
-		end)
-
-		if success and path.Status == Enum.PathStatus.Success then
-			local pathWaypoints = path:GetWaypoints()
-			if #pathWaypoints > 1 then
-				humanoid:MoveTo(pathWaypoints[2].Position)
-			elseif #pathWaypoints > 0 then
-				humanoid:MoveTo(pathWaypoints[1].Position)
-			end
-		else
-			humanoid:MoveTo(playerRootPart.Position)
-		end
-	end
-
-	if chaseStarted then
-		LogStatus(("Chase ended (%s)"):format(chaseReason))
-	end
-end
-
-function AIService:FindClosestWaypoint(position, waypoints)
-	local closestWaypoint = nil
-	local closestIndex = -1
-	local minDistance = math.huge
-
-	for i, waypoint in ipairs(waypoints) do
-		local distance = (waypoint.WorldPosition - position).Magnitude
-		if distance < minDistance then
-			minDistance = distance
-			closestWaypoint = waypoint
-			closestIndex = i
-		end
-	end
-
-	return closestIndex
-end
-
--- instrument PatrolWaypoints
-function AIService:PatrolWaypoints()
-	local myers = self:FindMyersModel()
-
-	for _, part in ipairs(myers:GetDescendants()) do
-		if part:IsA("BasePart") then
-			part:SetNetworkOwner(nil)
-		end
-	end
-
-	local waypoints = self:GetWaypoints()
-	local waypointIndex = 1
-	local targetPosition = nil
-
-	LogStatus("Starting patrol")
-
-	while true do
-		task.wait(0.1)
-
-		if myers and myers:FindFirstChild("Humanoid") and myers:FindFirstChild("HumanoidRootPart") then
-			local humanoid = myers.Humanoid
-			local rootPart = myers.HumanoidRootPart
-			local closestPlayer = self:GetClosestPlayer()
-
-			if closestPlayer and closestPlayer.Character and closestPlayer.Character:FindFirstChild("HumanoidRootPart") then
-				local distance = (closestPlayer.Character.HumanoidRootPart.Position - rootPart.Position).Magnitude
-
-				if distance <= self.DetectionDistance then
-					local raycastParams = RaycastParams.new()
-					raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
-					raycastParams.FilterDescendantsInstances = { myers }
-
-					local direction = (closestPlayer.Character.HumanoidRootPart.Position - rootPart.Position)
-					local raycastResult = workspace:Raycast(rootPart.Position, direction, raycastParams)
-
-					if raycastResult and raycastResult.Instance:IsDescendantOf(closestPlayer.Character) then
-						LogStatus(("Player %s detected, switching to chase"):format(closestPlayer.Name))
-						self:MoveToPlayer()
-						-- resume patrol
-						waypointIndex = self:FindClosestWaypoint(rootPart.Position, waypoints)
-						if waypoints[waypointIndex] then
-							targetPosition = waypoints[waypointIndex].WorldPosition
-							LogStatus(("Resuming patrol at waypoint %d"):format(waypointIndex))
-							humanoid:MoveTo(targetPosition)
-						else
-							targetPosition = nil
-							LogStatus("Unable to find waypoint on resume")
-						end
-						continue
-					end
-				end
-			end
-
-			-- waypoint movement
-			local hasReached = targetPosition and (rootPart.Position - targetPosition).Magnitude < 4
-			if not targetPosition or hasReached then
-				local currentWaypoint = waypoints[waypointIndex]
-				if currentWaypoint then
-					targetPosition = currentWaypoint.WorldPosition
-					LogStatus(("Heading to waypoint %d"):format(waypointIndex))
-					humanoid:MoveTo(targetPosition)
-
-					waypointIndex += 1
-					if waypointIndex > #waypoints then
-						waypointIndex = 1
-						LogStatus("Looping back to first waypoint")
-					end
-				end
-			end
-		end
-	end
+	self:PatrolWaypoints(myers, humanoid, rootPart, waypoints)
 end
 
 return AIService
